@@ -61,9 +61,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif ($action === 'password') {
         $pwd = (string)($_POST['pwd'] ?? '');
         $pwd2 = (string)($_POST['pwd2'] ?? '');
+        $pwdLen = password_length($pwd);
         if ($pwd !== $pwd2) {
             flash_set('error', '两次输入的密码不一致');
-        } elseif (strlen($pwd) < 8 || strlen($pwd) > 32) {
+        } elseif ($pwdLen < 8 || $pwdLen > 32) {
             flash_set('error', '密码长度需为 8-32 个字符');
         } elseif (admin_update_user_password((int)$target['user_id'], $pwd)) {
             flash_set('success', '玩家密码修改成功（该玩家的游戏登录 token 已失效）');

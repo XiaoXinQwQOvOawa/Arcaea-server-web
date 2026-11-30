@@ -458,6 +458,28 @@ function user_login(string $name, string $password): array
 
 /* ============================ 注册 ============================ */
 
+/** 邮箱格式校验，返回错误信息；合法返回 null */
+function validate_email_address(string $email): ?string
+{
+    $emailLen = function_exists('mb_strlen') ? mb_strlen($email) : strlen($email);
+    if ($emailLen < 4 || $emailLen > 64 || !str_contains($email, '@') || !str_contains($email, '.')) {
+        return '邮箱格式不正确';
+    }
+
+    return null;
+}
+
+/** 密码长度（按字符计）；没有 mbstring 时按 UTF-8 码点计数 */
+function password_length(string $password): int
+{
+    if (function_exists('mb_strlen')) {
+        return mb_strlen($password, 'UTF-8');
+    }
+
+    $count = preg_match_all('/./us', $password, $matches);
+    return $count === false ? strlen($password) : $count;
+}
+
 /** 参数校验，返回错误信息；合法返回 null */
 function validate_register_input(string $name, string $password, string $email): ?string
 {
@@ -466,17 +488,112 @@ function validate_register_input(string $name, string $password, string $email):
         return '用户名长度需为 3-16 个字符';
     }
 
-    $pwdLen = strlen($password);
+    $pwdLen = password_length($password);
     if ($pwdLen < 8 || $pwdLen > 32) {
         return '密码长度需为 8-32 个字符';
     }
 
-    $emailLen = function_exists('mb_strlen') ? mb_strlen($email) : strlen($email);
-    if ($emailLen < 4 || $emailLen > 64 || !str_contains($email, '@') || !str_contains($email, '.')) {
-        return '邮箱格式不正确';
+    return validate_email_address($email);
+}
+
+/** 生成一个未被占用的 9 位数字好友码；冲突 1000 次后返回 null */
+function user_generate_code(PDO $db): ?string
+{
+    for ($i = 0; $i <= 1000; $i++) {
+        $code = '';
+        for ($j = 0; $j < 9; $j++) {
+            $code .= (string)random_int(0, 9);
+        }
+        $stmt = $db->prepare('SELECT 1 FROM user WHERE user_code = :code');
+        $stmt->execute([':code' => $code]);
+        if (!$stmt->fetch()) {
+            return $code;
+        }
+    }
+    return null;
+}
+
+/**
+ * 在调用方的事务内写入新账号的 user 行与初始角色。
+ * 调用方负责生成 user_id / 好友码并完成唯一性校验。
+ */
+function user_insert_new_account(
+    PDO $db,
+    int $userId,
+    string $name,
+    string $password,
+    string $email,
+    string $userCode,
+    int $defaultMemories
+): void {
+    $now = (int)round(microtime(true) * 1000);
+
+    $stmt = $db->prepare(
+        'INSERT INTO user
+            (user_id, name, password, join_date, user_code, rating_ptt,
+             character_id, is_skill_sealed, is_char_uncapped, is_char_uncapped_override,
+             is_hide_rating, favorite_character, max_stamina_notification_enabled,
+             current_map, ticket, prog_boost, email, is_allow_marketing_email)
+         VALUES
+            (:user_id, :name, :password, :join_date, :user_code, 0, 0, 0, 0, 0, 0,
+             -1, 0, \'\', :memories, 0, :email, 0)'
+    );
+    $stmt->execute([
+        ':user_id'   => $userId,
+        ':name'      => $name,
+        ':password'  => hash_password($password),
+        ':join_date' => $now,
+        ':user_code' => $userCode,
+        ':memories'  => $defaultMemories,
+        ':email'     => $email,
+    ]);
+
+    // 初始角色：角色 0（Hikari）与 1（Tairitsu）
+    $stmt = $db->prepare(
+        'INSERT INTO user_char
+            (user_id, character_id, level, exp, is_uncapped, is_uncapped_override, skill_flag)
+         VALUES (:user_id, :cid, 1, 0, 0, 0, 0)'
+    );
+    foreach ([0, 1] as $cid) {
+        $stmt->execute([':user_id' => $userId, ':cid' => $cid]);
     }
 
-    return null;
+    // user_char_full：全解锁所有角色
+    $charRows = $db->query('SELECT character_id, max_level, is_uncapped FROM characters')->fetchAll();
+    $stmt = $db->prepare(
+        'REPLACE INTO user_char_full
+            (user_id, character_id, level, exp, is_uncapped, is_uncapped_override, skill_flag)
+         VALUES (:user_id, :cid, :level, :exp, :uncap, 0, 0)'
+    );
+    foreach ($charRows as $ch) {
+        $maxLevel = (int)$ch['max_level'];
+        $stmt->execute([
+            ':user_id' => $userId,
+            ':cid'     => $ch['character_id'],
+            ':level'   => $maxLevel,
+            ':exp'     => $maxLevel === 30 ? 25000 : 10000,
+            ':uncap'   => (int)$ch['is_uncapped'],
+        ]);
+    }
+}
+
+/**
+ * 取得与 Python 注册流程共用的 MySQL 命名锁。
+ * 10 秒内未取得（或发生错误）返回 false，调用方不应进入注册临界区。
+ */
+function user_acquire_registration_lock(PDO $db): bool
+{
+    $result = $db->query("SELECT GET_LOCK('arcaea_db_critical_section', 10)")->fetchColumn();
+    return (string)$result === '1';
+}
+
+/** 释放注册命名锁（只能在确认持锁后调用） */
+function user_release_registration_lock(PDO $db): void
+{
+    try {
+        $db->query("SELECT RELEASE_LOCK('arcaea_db_critical_section')")->fetchColumn();
+    } catch (Throwable $ignore) {
+    }
 }
 
 /**
@@ -500,7 +617,9 @@ function user_register(string $name, string $password, string $email, ?callable 
     $locked = false;
     try {
         // 与 Python 端的注册临界区使用同一把 MySQL 命名锁
-        $db->query("SELECT GET_LOCK('arcaea_db_critical_section', 10)")->fetchColumn();
+        if (!user_acquire_registration_lock($db)) {
+            return [false, '系统繁忙，请稍后重试'];
+        }
         $locked = true;
 
         $db->beginTransaction();
@@ -524,73 +643,13 @@ function user_register(string $name, string $password, string $email, ?callable 
         $userId = $maxId > 0 ? $maxId + 1 : 2000001;
 
         // 生成 9 位数字好友码
-        $userCode = null;
-        for ($i = 0; $i <= 1000; $i++) {
-            $code = '';
-            for ($j = 0; $j < 9; $j++) {
-                $code .= (string)random_int(0, 9);
-            }
-            $stmt = $db->prepare('SELECT 1 FROM user WHERE user_code = :code');
-            $stmt->execute([':code' => $code]);
-            if (!$stmt->fetch()) {
-                $userCode = $code;
-                break;
-            }
-        }
+        $userCode = user_generate_code($db);
         if ($userCode === null) {
             $db->rollBack();
             return [false, '暂时无法生成好友码，请稍后重试'];
         }
 
-        $now = (int)round(microtime(true) * 1000);
-
-        $stmt = $db->prepare(
-            'INSERT INTO user
-                (user_id, name, password, join_date, user_code, rating_ptt,
-                 character_id, is_skill_sealed, is_char_uncapped, is_char_uncapped_override,
-                 is_hide_rating, favorite_character, max_stamina_notification_enabled,
-                 current_map, ticket, prog_boost, email, is_allow_marketing_email)
-             VALUES
-                (:user_id, :name, :password, :join_date, :user_code, 0, 0, 0, 0, 0, 0,
-                 -1, 0, \'\', :memories, 0, :email, 0)'
-        );
-        $stmt->execute([
-            ':user_id'   => $userId,
-            ':name'      => $name,
-            ':password'  => hash_password($password),
-            ':join_date' => $now,
-            ':user_code' => $userCode,
-            ':memories'  => $defaultMemories,
-            ':email'     => $email,
-        ]);
-
-        // 初始角色：角色 0（Hikari）与 1（Tairitsu）
-        $stmt = $db->prepare(
-            'INSERT INTO user_char
-                (user_id, character_id, level, exp, is_uncapped, is_uncapped_override, skill_flag)
-             VALUES (:user_id, :cid, 1, 0, 0, 0, 0)'
-        );
-        foreach ([0, 1] as $cid) {
-            $stmt->execute([':user_id' => $userId, ':cid' => $cid]);
-        }
-
-        // user_char_full：全解锁所有角色
-        $charRows = $db->query('SELECT character_id, max_level, is_uncapped FROM characters')->fetchAll();
-        $stmt = $db->prepare(
-            'REPLACE INTO user_char_full
-                (user_id, character_id, level, exp, is_uncapped, is_uncapped_override, skill_flag)
-             VALUES (:user_id, :cid, :level, :exp, :uncap, 0, 0)'
-        );
-        foreach ($charRows as $ch) {
-            $maxLevel = (int)$ch['max_level'];
-            $stmt->execute([
-                ':user_id' => $userId,
-                ':cid'     => $ch['character_id'],
-                ':level'   => $maxLevel,
-                ':exp'     => $maxLevel === 30 ? 25000 : 10000,
-                ':uncap'   => (int)$ch['is_uncapped'],
-            ]);
-        }
+        user_insert_new_account($db, $userId, $name, $password, $email, $userCode, $defaultMemories);
 
         if ($claimInvite !== null) {
             [$ok, $err] = $claimInvite($db, $userId);
@@ -614,10 +673,7 @@ function user_register(string $name, string $password, string $email, ?callable 
         return [false, '注册失败，请稍后重试'];
     } finally {
         if ($locked) {
-            try {
-                $db->query("SELECT RELEASE_LOCK('arcaea_db_critical_section')")->fetchColumn();
-            } catch (Throwable $ignore) {
-            }
+            user_release_registration_lock($db);
         }
     }
 }

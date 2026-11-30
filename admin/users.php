@@ -8,6 +8,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../includes/bootstrap.php';
 require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../includes/ban.php';
+require_once __DIR__ . '/../includes/invite.php';
 require_once __DIR__ . '/../includes/mailer.php';
 require_once __DIR__ . '/../includes/admin.php';
 require_once __DIR__ . '/../includes/admin_players.php';
@@ -28,7 +29,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $targetId = (int)($_POST['user_id'] ?? 0);
         $target = $targetId > 0 ? admin_user_by_id($targetId) : null;
 
-        if ($action === 'ban_user') {
+        if ($action === 'create_user') {
+            $inviteCode = trim((string)($_POST['invite_code'] ?? ''));
+            $claim = null;
+            if ($inviteCode !== '') {
+                $claim = static function (PDO $db, int $userId) use ($inviteCode): array {
+                    return invite_claim($db, $inviteCode, $userId);
+                };
+            }
+
+            [$ok, $message] = admin_create_user([
+                'name'      => (string)($_POST['name'] ?? ''),
+                'password'  => (string)($_POST['password'] ?? ''),
+                'email'     => (string)($_POST['email'] ?? ''),
+            ], $claim);
+
+            flash_set($ok ? 'success' : 'error', $message);
+            if ($ok) {
+                $search = trim((string)($_POST['name'] ?? ''));
+            }
+        } elseif ($action === 'ban_user') {
             if ($target === null) {
                 flash_set('error', '该用户不存在');
             } elseif ($targetId === $meId) {
@@ -110,7 +130,7 @@ page_start([
     'title'    => '用户管理',
     'heading'  => '用户管理',
     'eyebrow'  => 'ADMIN · USERS',
-    'subtitle' => '搜索玩家、封禁 / 解封账号，或删除账号及其全部数据。',
+    'subtitle' => '创建账号、搜索玩家、封禁 / 解封，或删除账号及其全部数据。',
     'active'   => 'admin',
 ]);
 ?>
@@ -129,6 +149,54 @@ page_start([
 </section>
 
 <?php render_admin_tabs('users'); ?>
+
+<section class="card">
+    <div class="card-head">
+        <div>
+            <span class="eyebrow">CREATE USER</span>
+            <h3>创建用户</h3>
+        </div>
+        <?= nav_icon('user') ?>
+    </div>
+
+    <form method="post" action="<?= e(url('admin/users.php')) ?>" class="form">
+        <input type="hidden" name="csrf" value="<?= e($csrf) ?>">
+        <input type="hidden" name="action" value="create_user">
+        <input type="hidden" name="q" value="<?= e($q) ?>">
+
+        <div class="form-row">
+            <div class="field">
+                <label for="create-name">用户名</label>
+                <input type="text" id="create-name" name="name" required minlength="3" maxlength="16"
+                       autocomplete="off" placeholder="3-16 个字符（游戏内用户名）">
+            </div>
+            <div class="field">
+                <label for="create-email">邮箱（选填）</label>
+                <input type="email" id="create-email" name="email" maxlength="64"
+                       autocomplete="off" placeholder="用于玩家自助找回密码">
+            </div>
+        </div>
+
+        <div class="field">
+            <label for="create-password">初始密码（选填）</label>
+            <input type="password" id="create-password" name="password"
+                   autocomplete="new-password" placeholder="8-32 个字符">
+            <p class="form-hint">留空则自动生成，创建成功后只显示一次；好友码会自动随机生成。</p>
+        </div>
+
+        <div class="field">
+            <label for="create-invite">邀请码（选填）</label>
+            <input type="text" id="create-invite" name="invite_code" maxlength="32"
+                   autocomplete="off" placeholder="填写后该邀请码会被标记为已使用">
+        </div>
+
+        <p class="form-hint">创建后账号可立即登录游戏与网站，不需要邮箱验证码。邮箱留空时玩家无法自助找回密码。</p>
+
+        <div class="form-actions">
+            <button type="submit" class="btn btn-primary">创建用户</button>
+        </div>
+    </form>
+</section>
 
 <section class="card">
     <div class="card-head">

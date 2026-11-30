@@ -143,7 +143,7 @@ page_start([
         </a>
         <a class="quick-link" href="<?= e(url('admin/users.php')) ?>">
             <span class="quick-icon"><?= nav_icon('users') ?></span>
-            <span><strong>用户管理</strong><small>搜索玩家 / 封禁 / 解封 / 删除账号</small></span>
+            <span><strong>用户管理</strong><small>创建用户 / 搜索 / 封禁 / 删除账号</small></span>
         </a>
         <a class="quick-link" href="<?= e(url('admin/appeals.php')) ?>">
             <span class="quick-icon"><?= nav_icon('lock') ?></span>

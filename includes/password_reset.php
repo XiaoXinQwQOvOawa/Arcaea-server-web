@@ -183,7 +183,7 @@ function password_reset_complete(string $token, string $password): array
         return [false, '该账号已被封禁，无法重置密码'];
     }
 
-    $pwdLen = strlen($password);
+    $pwdLen = password_length($password);
     if ($pwdLen < 8 || $pwdLen > 32) {
         return [false, '密码长度需为 8-32 个字符'];
     }

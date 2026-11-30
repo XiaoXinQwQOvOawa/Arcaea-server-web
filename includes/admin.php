@@ -6,6 +6,8 @@ declare(strict_types=1);
  */
 
 require_once __DIR__ . '/bootstrap.php';
+require_once __DIR__ . '/auth.php';
+require_once __DIR__ . '/ban.php';
 
 /* ============================ 统计 ============================ */
 
@@ -129,6 +131,116 @@ function admin_user_list(string $search = '', int $limit = 20, int $offset = 0):
     unset($row);
 
     return $rows;
+}
+
+/* ============================ 创建账号 ============================ */
+
+/**
+ * 管理员创建账号。
+ *
+ * 与注册使用同一套 user_id / 好友码 / 初始角色规则，但：
+ * - 不要求邮箱验证码，邮箱可以留空（留空后无法自助找回密码）
+ * - 不修改当前管理员的登录状态
+ * - 密码留空时自动生成，并在返回信息中给出一次
+ *
+ * @param array<string, mixed> $input name / password / email
+ * @param callable(PDO, int): array|null $claimInvite 返回 [bool, ?string]
+ * @return array{0: bool, 1: string} [是否成功, 提示信息]
+ */
+function admin_create_user(array $input, ?callable $claimInvite = null): array
+{
+    $name = trim((string)($input['name'] ?? ''));
+    $password = (string)($input['password'] ?? '');
+    $email = trim((string)($input['email'] ?? ''));
+
+    $nameLen = function_exists('mb_strlen') ? mb_strlen($name) : strlen($name);
+    if ($nameLen < 3 || $nameLen > 16) {
+        return [false, '用户名长度需为 3-16 个字符'];
+    }
+
+    $generatedPassword = false;
+    if ($password === '') {
+        $password = ban_random_password();
+        $generatedPassword = true;
+    } else {
+        $pwdLen = password_length($password);
+        if ($pwdLen < 8 || $pwdLen > 32) {
+            return [false, '密码长度需为 8-32 个字符'];
+        }
+    }
+
+    if ($email !== '') {
+        $emailError = validate_email_address($email);
+        if ($emailError !== null) {
+            return [false, $emailError];
+        }
+    }
+
+    $defaultMemories = (int)(app_config()['default_memories'] ?? 0);
+
+    $db = app_db();
+    $locked = false;
+
+    try {
+        if (!user_acquire_registration_lock($db)) {
+            return [false, '系统繁忙，请稍后重试'];
+        }
+        $locked = true;
+
+        $db->beginTransaction();
+
+        $stmt = $db->prepare('SELECT 1 FROM user WHERE name = :name');
+        $stmt->execute([':name' => $name]);
+        if ($stmt->fetch()) {
+            $db->rollBack();
+            return [false, '用户名已被使用'];
+        }
+
+        if ($email !== '') {
+            $stmt = $db->prepare('SELECT 1 FROM user WHERE email = :email');
+            $stmt->execute([':email' => $email]);
+            if ($stmt->fetch()) {
+                $db->rollBack();
+                return [false, '该邮箱已被注册'];
+            }
+        }
+
+        $userCode = user_generate_code($db);
+        if ($userCode === null) {
+            $db->rollBack();
+            return [false, '暂时无法生成好友码，请稍后重试'];
+        }
+
+        $maxId = (int)$db->query('SELECT MAX(user_id) FROM user')->fetchColumn();
+        $userId = $maxId > 0 ? $maxId + 1 : 2000001;
+
+        user_insert_new_account($db, $userId, $name, $password, $email, $userCode, $defaultMemories);
+
+        if ($claimInvite !== null) {
+            [$ok, $err] = $claimInvite($db, $userId);
+            if (!$ok) {
+                $db->rollBack();
+                return [false, (string)($err ?? '邀请码无效')];
+            }
+        }
+
+        $db->commit();
+
+        $message = '已创建用户「' . $name . '」（UID ' . $userId . '，好友码 ' . $userCode . '）';
+        if ($generatedPassword) {
+            $message .= '，初始密码：' . $password;
+        }
+        return [true, $message];
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        return [false, '创建失败，请稍后重试'];
+    } finally {
+        if ($locked) {
+            user_release_registration_lock($db);
+        }
+    }
 }
 
 /* ============================ 删除账号 ============================ */
